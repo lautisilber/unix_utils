@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# test_kill_on_string.sh
+# test_kill_on_str.sh
 #
-# Test suite for kill_on_string.c (the filter-mode version: reads stdin,
+# Test suite for kill_on_str.c (the filter-mode version: reads stdin,
 # forwards to stdout, kills its process group on a pattern match).
 #
 # Usage:
-#   ./test_kill_on_string.sh path/to/kill_on_string.c
+#   ./test_kill_on_str.sh path/to/kill_on_str.c
 #
 # Builds the binary fresh, runs each test in its own process group
-# (via setsid) so a triggered kill(0, SIGTERM) only affects that test
+# (via isolate, a portable setsid) so a triggered kill(0, SIGTERM) only affects that test
 # and not this test runner, and reports PASS/FAIL for each case.
 
 set -u
 
-SRC="${1:-kill_on_string.c}"
+SRC="${1:-kill_on_str.c}"
 if [ ! -f "$SRC" ]; then
-    echo "usage: $0 path/to/kill_on_string.c"
+    echo "usage: $0 path/to/kill_on_str.c"
     exit 2
 fi
 
 WORKDIR=$(mktemp -d)
-BIN="$WORKDIR/kill_on_string"
+BIN="$WORKDIR/kill_on_str"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "Building $SRC ..."
@@ -33,6 +33,22 @@ echo
 
 PASS=0
 FAIL=0
+
+# isolate cmd... - run cmd in a new session/process group and wait for it.
+# Uses setsid(1) when available (Linux); macOS has none, so fall back to perl.
+isolate() {
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@"
+    else
+        perl -MPOSIX -e '
+            my $pid = fork();
+            die "fork: $!" unless defined $pid;
+            if (!$pid) { POSIX::setsid(); exec @ARGV or die "exec: $!"; }
+            waitpid($pid, 0);
+            exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+        ' "$@"
+    fi
+}
 
 # fail(msg) - record a failure with a message
 fail() {
@@ -52,7 +68,7 @@ test_basic_match() {
     echo "[1] basic match forwards data then kills"
     local out="$WORKDIR/t1.out"
     : > "$out"
-    setsid bash -c "printf 'line1\nline2\nERROR: bad\nline4\n' | '$BIN' 'ERROR:' > '$out'" \
+    isolate bash -c "printf 'line1\nline2\nERROR: bad\nline4\n' | '$BIN' 'ERROR:' > '$out'" \
         2>"$WORKDIR/t1.err"
     sleep 0.2
     local expected=$'line1\nline2\nERROR: bad\nline4'
@@ -99,7 +115,7 @@ time.sleep(0.3)
 sys.stdout.write("OR: real problem\nmore text\n")
 sys.stdout.flush()
 PY
-    setsid bash -c "python3 '$WORKDIR/feed3.py' | '$BIN' 'ERROR:' > '$out'" \
+    isolate bash -c "python3 '$WORKDIR/feed3.py' | '$BIN' 'ERROR:' > '$out'" \
         2>"$WORKDIR/t3.err"
     sleep 0.5
     if grep -q "ERROR: real problem" "$out" && grep -q "matched" "$WORKDIR/t3.err"; then
@@ -133,7 +149,7 @@ sys.stdout.flush()
 PY
     # The live stream is: 200 A's, newline, "BB", newline, "CCC", newline.
     # It never contains the substring "BBA" anywhere.
-    setsid bash -c "python3 '$WORKDIR/feed4.py' | '$BIN' 'BBA' > '$out'" \
+    isolate bash -c "python3 '$WORKDIR/feed4.py' | '$BIN' 'BBA' > '$out'" \
         2>"$WORKDIR/t4.err"
     sleep 0.7
     local expected_bytes=208   # 201 + 2 + 1 + 3 + 1
@@ -153,7 +169,7 @@ test_match_at_start() {
     echo "[5] match at the very start of the stream"
     local out="$WORKDIR/t5.out"
     : > "$out"
-    setsid bash -c "printf 'ERROR: right away' | '$BIN' 'ERROR:' > '$out'" \
+    isolate bash -c "printf 'ERROR: right away' | '$BIN' 'ERROR:' > '$out'" \
         2>"$WORKDIR/t5.err"
     sleep 0.2
     if grep -q "ERROR: right away" "$out" && grep -q "matched" "$WORKDIR/t5.err"; then
@@ -170,7 +186,7 @@ test_single_char_needle() {
     echo "[6] single-character needle"
     local out="$WORKDIR/t6.out"
     : > "$out"
-    setsid bash -c "printf 'hello X world' | '$BIN' 'X' > '$out'" \
+    isolate bash -c "printf 'hello X world' | '$BIN' 'X' > '$out'" \
         2>"$WORKDIR/t6.err"
     sleep 0.2
     if grep -q "hello X world" "$out" && grep -q "matched" "$WORKDIR/t6.err"; then
@@ -219,6 +235,203 @@ test_empty_pattern_rejected() {
     fi
 }
 
+# ---------------------------------------------------------------------
+# Test 9: the whole pipeline is killed, not just the filter: a producer
+# that would otherwise sleep for 30s must die promptly.
+# ---------------------------------------------------------------------
+test_kills_whole_pipeline() {
+    echo "[9] match kills the entire pipeline promptly"
+    local out="$WORKDIR/t9.out"
+    : > "$out"
+    local start=$SECONDS
+    isolate bash -c "(printf 'hi X\n'; sleep 30) | '$BIN' 'X' | cat > '$out'" \
+        2>"$WORKDIR/t9.err"
+    local elapsed=$((SECONDS-start))
+    if [ "$elapsed" -lt 10 ] && grep -q "hi X" "$out" && grep -q "matched" "$WORKDIR/t9.err"; then
+        pass
+    else
+        fail "expected prompt kill with data forwarded; took ${elapsed}s out=[$(cat "$out")]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 10: needle spanning three separate reads (each shorter than it).
+# ---------------------------------------------------------------------
+test_split_three_reads() {
+    echo "[10] pattern spanning three reads is caught"
+    local out="$WORKDIR/t10.out"
+    : > "$out"
+    isolate bash -c "(printf 'AB'; sleep 0.2; printf 'CD'; sleep 0.2; printf 'EF'; sleep 30) | '$BIN' 'BCDE' > '$out'" \
+        2>"$WORKDIR/t10.err"
+    if [ "$(cat "$out")" = "ABCDEF" ] && grep -q "matched" "$WORKDIR/t10.err"; then
+        pass
+    else
+        fail "out=[$(cat "$out")] stderr=[$(cat "$WORKDIR/t10.err")]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 11: partial prefix followed by a mismatch, then the real match.
+# ---------------------------------------------------------------------
+test_partial_prefix_restart() {
+    echo "[11] partial prefix then real match"
+    local out="$WORKDIR/t11.out"
+    : > "$out"
+    isolate bash -c "(printf 'ABC'; sleep 0.2; printf 'ABCD'; sleep 30) | '$BIN' 'ABCD' > '$out'" \
+        2>"$WORKDIR/t11.err"
+    if [ "$(cat "$out")" = "ABCABCD" ] && grep -q "matched" "$WORKDIR/t11.err"; then
+        pass
+    else
+        fail "out=[$(cat "$out")] stderr=[$(cat "$WORKDIR/t11.err")]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 12: needle straddling a read boundary at the buffer size. The
+# feeder writes exactly BUFFER_SIZE (65536) bytes ending mid-needle,
+# pauses so the filter sees them as one full read, then writes the rest.
+# Every split point of the needle is tried, plus a 4096-byte boundary.
+# ---------------------------------------------------------------------
+test_buffer_boundary() {
+    echo "[12] match straddling the 65536-byte read boundary"
+    local in="$WORKDIR/t12.in" out="$WORKDIR/t12.out" bad=0 size k
+    cat > "$WORKDIR/feed12.py" <<'PY'
+import sys, time
+size, k = int(sys.argv[1]), int(sys.argv[2])
+n = b"NEEDLE"
+sys.stdout.buffer.write(b"a" * (size - k) + n[:k])
+sys.stdout.buffer.flush()
+time.sleep(0.2)
+sys.stdout.buffer.write(n[k:] + b"b" * 50)
+sys.stdout.buffer.flush()
+time.sleep(30)
+PY
+    for size in 65536 4096; do
+        for k in 1 2 3 4 5; do
+            python3 -c "
+import sys
+n = b'NEEDLE'
+sys.stdout.buffer.write(b'a' * ($size - $k) + n[:$k] + n[$k:] + b'b' * 50)" > "$in"
+            : > "$out"
+            isolate bash -c "python3 '$WORKDIR/feed12.py' $size $k | '$BIN' 'NEEDLE' > '$out'" \
+                2>"$WORKDIR/t12.err"
+            if ! cmp -s "$in" "$out" || ! grep -q "matched" "$WORKDIR/t12.err"; then
+                bad=1
+                echo "    size $size split $k: wrote $(wc -c < "$out" | tr -d ' ') of $(wc -c < "$in" | tr -d ' ') bytes"
+            fi
+        done
+    done
+    if [ "$bad" -eq 0 ]; then pass; else fail "boundary match missed or output truncated"; fi
+}
+
+# ---------------------------------------------------------------------
+# Test 13: binary data (NULs, high bytes) with a high-byte needle.
+# ---------------------------------------------------------------------
+test_binary() {
+    echo "[13] binary data and high-byte needle"
+    local out="$WORKDIR/t13.out"
+    : > "$out"
+    isolate bash -c "(printf 'a\0b\377\376c'; sleep 30) | '$BIN' \$'\\xff\\xfe' > '$out'" \
+        2>"$WORKDIR/t13.err"
+    if [ "$(od -An -tx1 "$out" | tr -d ' \n')" = "610062fffe63" ] && [[ "$(cat "$WORKDIR/t13.err")" == *matched* ]]; then
+        pass
+    else
+        fail "out=[$(od -An -tx1 "$out")] stderr=[$(cat "$WORKDIR/t13.err")]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 14: large clean stream (5 MB of random bytes) passes through
+# byte-for-byte with exit 0.
+# ---------------------------------------------------------------------
+test_large_passthrough() {
+    echo "[14] 5MB random passthrough is byte-identical"
+    local in="$WORKDIR/t14.in" out="$WORKDIR/t14.out"
+    head -c 5000000 /dev/urandom > "$in"
+    "$BIN" "NEVER_IN_RANDOM_DATA_XYZ" < "$in" > "$out"
+    local status=$?
+    if cmp -s "$in" "$out" && [ "$status" -eq 0 ]; then
+        pass
+    else
+        fail "output differs from input or exit=$status"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 15: pattern truncated by EOF must not match.
+# ---------------------------------------------------------------------
+test_truncated_at_eof() {
+    echo "[15] pattern cut off by EOF does not match"
+    printf 'ERRO' | "$BIN" "ERROR" > "$WORKDIR/t15.out" 2>"$WORKDIR/t15.err"
+    local status=$?
+    if [ "$status" -eq 0 ] && ! grep -q "matched" "$WORKDIR/t15.err"; then
+        pass
+    else
+        fail "exit=$status stderr=[$(cat "$WORKDIR/t15.err")]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 16: pattern is literal, not a regex.
+# ---------------------------------------------------------------------
+test_literal_pattern() {
+    echo "[16] pattern is matched literally"
+    printf 'axb' | "$BIN" "a.b" > /dev/null 2>"$WORKDIR/t16a.err"
+    local s1=$?
+    local out="$WORKDIR/t16.out"
+    isolate bash -c "(printf 'a.*b'; sleep 30) | '$BIN' '.*' > '$out'" 2>"$WORKDIR/t16b.err"
+    if [ "$s1" -eq 0 ] && ! grep -q "matched" "$WORKDIR/t16a.err" && grep -q "matched" "$WORKDIR/t16b.err"; then
+        pass
+    else
+        fail "'.' acted as wildcard or literal '.*' missed"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 17: wrong argument counts are rejected with exit 2.
+# ---------------------------------------------------------------------
+test_bad_args() {
+    echo "[17] missing/extra arguments rejected"
+    echo x | "$BIN" > /dev/null 2>&1;      local s1=$?
+    echo x | "$BIN" a b > /dev/null 2>&1;  local s2=$?
+    if [ "$s1" -eq 2 ] && [ "$s2" -eq 2 ]; then
+        pass
+    else
+        fail "expected exit 2 for both, got $s1 and $s2"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 18: downstream closing early must not hang or crash the filter.
+# ---------------------------------------------------------------------
+test_downstream_closes() {
+    echo "[18] downstream exits early: filter exits instead of hanging"
+    local start=$SECONDS
+    isolate bash -c "yes | '$BIN' 'NEVER_MATCHES_XYZ' | head -1 > /dev/null" 2>/dev/null
+    local elapsed=$((SECONDS-start))
+    if [ "$elapsed" -lt 10 ]; then
+        pass
+    else
+        fail "took ${elapsed}s (hung?)"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 19: under job control (as in an interactive shell) only the
+# pipeline dies; the shell survives and sees 143 (SIGTERM) statuses.
+# ---------------------------------------------------------------------
+test_job_control() {
+    echo "[19] with job control the shell survives, pipeline gets SIGTERM"
+    local out="$WORKDIR/t19.out"
+    isolate bash -c "set -m; (echo hi; sleep 30) | '$BIN' 'hi' | cat > /dev/null; echo \"alive \${PIPESTATUS[*]}\" > '$out'" \
+        2>/dev/null
+    if [ "$(cat "$out" 2>/dev/null)" = "alive 143 143 143" ]; then
+        pass
+    else
+        fail "got [$(cat "$out" 2>/dev/null)]"
+    fi
+}
+
 test_basic_match
 test_no_match
 test_split_match
@@ -227,6 +440,17 @@ test_match_at_start
 test_single_char_needle
 test_multi_chunk_clean
 test_empty_pattern_rejected
+test_kills_whole_pipeline
+test_split_three_reads
+test_partial_prefix_restart
+test_buffer_boundary
+test_binary
+test_large_passthrough
+test_truncated_at_eof
+test_literal_pattern
+test_bad_args
+test_downstream_closes
+test_job_control
 
 echo
 echo "===================="

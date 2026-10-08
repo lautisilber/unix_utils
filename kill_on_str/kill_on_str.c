@@ -20,9 +20,10 @@
 #include <signal.h>
 #include <errno.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/types.h>
 
-#define BUFFER_SIZE 4096
+#define BUFFER_SIZE 65536
 
 static void usage(const char *prog) {
     fprintf(stderr, "usage: %s <pattern>\n", prog);
@@ -78,14 +79,21 @@ int main(int argc, char *argv[]) {
             ssize_t w = write(STDOUT_FILENO, buffer + needle_len + written, (size_t)(n - written));
             if (w < 0) {
                 if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    // stdout is non-blocking and full: wait until writable
+                    struct pollfd pfd = { .fd = STDOUT_FILENO, .events = POLLOUT };
+                    poll(&pfd, 1, -1);
+                    continue;
+                }
                 free(buffer);
-                if (errno == EPIPE) return 0; // downstream gone
+                // downstream gone: exit like cat would, so the producer
+                // gets SIGPIPE on its next write and the pipeline winds down
+                if (errno == EPIPE) return 0;
                 perror("write");
                 return 1;
             }
             written += w;
         }
-        fflush(stdout);
 
         // Only the carry_len real carried-over bytes plus the n bytes
         // just read are valid data - that's the only window we search.
@@ -94,7 +102,6 @@ int main(int argc, char *argv[]) {
         char *window = buffer + needle_len - carry_len;
         const size_t window_len = carry_len + (size_t)n;
         if (memmem(window, window_len, needle, needle_len) != NULL) {
-            fflush(stdout);
             fprintf(stderr, "kill_on_str: pattern \"%s\" matched, killing pipeline\n", needle);
             fflush(stderr);
 
