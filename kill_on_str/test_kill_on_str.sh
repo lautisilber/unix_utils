@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # test_kill_on_str.sh
 #
-# Test suite for kill_on_str.c (the filter-mode version: reads stdin,
-# forwards to stdout, kills its process group on a pattern match).
+# Test suite for kill_on_str.c (a filter: reads stdin, forwards to stdout
+# unchanged, kills its process group on a pattern match; --help for usage).
 #
 # Usage:
-#   ./test_kill_on_str.sh path/to/kill_on_str.c
+#   ./test_kill_on_str.sh path/to/kill_on_str.c     (compiler: $CC, default cc)
 #
 # Builds the binary fresh, runs each test in its own process group
 # (via isolate, a portable setsid) so a triggered kill(0, SIGTERM) only affects that test
@@ -24,7 +24,7 @@ BIN="$WORKDIR/kill_on_str"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "Building $SRC ..."
-if ! gcc -Wall -Wextra -O2 -o "$BIN" "$SRC"; then
+if ! "${CC:-cc}" -Wall -Wextra -O2 -o "$BIN" "$SRC"; then
     echo "BUILD FAILED"
     exit 1
 fi
@@ -432,6 +432,56 @@ test_job_control() {
     fi
 }
 
+# ---------------------------------------------------------------------
+# Test 20: --help prints usage and tips to stdout and exits 0.
+# ---------------------------------------------------------------------
+test_help() {
+    echo "[20] --help / -h print usage and tips, exit 0"
+    local out1 out2
+    out1=$("$BIN" --help 2>/dev/null); local s1=$?
+    out2=$("$BIN" -h 2>/dev/null);     local s2=$?
+    if [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ] && [ "$out1" = "$out2" ] \
+       && [[ "$out1" == *usage:* ]] && [[ "$out1" == *"2>&1"* ]] && [[ "$out1" == *script* ]] \
+       && [[ "$out1" == *"set -m"* ]]; then
+        pass
+    else
+        fail "s1=$s1 s2=$s2 out=[$out1]"
+    fi
+}
+
+# ---------------------------------------------------------------------
+# Test 21: a non-blocking stdout that is full (EAGAIN) must be waited out,
+# not treated as an error that would kill the pipeline. The reader is slow
+# on purpose so the pipe fills up; 3MB must arrive intact.
+# ---------------------------------------------------------------------
+test_nonblocking_stdout() {
+    echo "[21] non-blocking stdout: EAGAIN is waited out, nothing lost"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "  SKIP (python3 not available)"; return
+    fi
+    local res
+    res=$(python3 - "$BIN" <<'PY'
+import os, subprocess, sys, threading, time
+r, w = os.pipe()
+os.set_blocking(w, False)           # O_NONBLOCK lives on the open file description,
+p = subprocess.Popen([sys.argv[1], "NEVER_IN_DATA"], stdin=subprocess.PIPE, stdout=w)  # so the tool sees it too
+os.close(w)
+data = b"x" * 3_000_000
+threading.Thread(target=lambda: (p.stdin.write(data), p.stdin.close()), daemon=True).start()
+got = 0
+while True:
+    chunk = os.read(r, 4096)
+    if not chunk:
+        break
+    got += len(chunk)
+    if got < 400_000:
+        time.sleep(0.001)           # slow reader, so the pipe fills and write() hits EAGAIN
+print(got, p.wait())
+PY
+)
+    if [ "$res" = "3000000 0" ]; then pass; else fail "got [$res] (expected [3000000 0])"; fi
+}
+
 test_basic_match
 test_no_match
 test_split_match
@@ -451,6 +501,8 @@ test_literal_pattern
 test_bad_args
 test_downstream_closes
 test_job_control
+test_help
+test_nonblocking_stdout
 
 echo
 echo "===================="
